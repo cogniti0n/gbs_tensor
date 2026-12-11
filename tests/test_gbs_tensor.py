@@ -7,7 +7,8 @@ import pytest
 from scipy.linalg import expm
 from scipy.stats import unitary_group
 
-from gbs_tensor import bs, canon_form, gbs, loc_prop, squeezed
+from gbs_tensor import bs, canon_form, gbs, gbs_hafnian, hafnian, loc_prop, squeezed
+from gbs_tensor.hafnian import hafnian_brute_force
 
 
 def mps_to_dense(M):
@@ -125,3 +126,38 @@ def test_canon_form(id):
         assert np.allclose(np.einsum("abp,acp->bc", A.conj(), A), np.eye(A.shape[1]))
     for A in M2[id + 1 :]:  # right-canonical
         assert np.allclose(np.einsum("abp,cbp->ac", A.conj(), A), np.eye(A.shape[0]))
+
+
+@pytest.mark.parametrize("n", [0, 2, 4, 6, 8, 10])
+def test_hafnian_matches_brute_force(n):
+    rng = np.random.default_rng(n)
+    A = rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n))
+    A = A + A.T
+    assert hafnian(A) == pytest.approx(hafnian_brute_force(A), rel=1e-10)
+
+
+def test_hafnian_known_values():
+    assert hafnian(np.ones((6, 6))) == pytest.approx(15)  # 5!! perfect matchings
+    assert hafnian(np.ones((5, 5))) == 0  # odd size
+
+
+def test_gbs_hafnian_matches_dense(U3):
+    n_out = [2, 1, 1]
+    z = [1.0, 1j, 0.5]
+    N = sum(n_out)
+    sq = reduce(np.kron, [squeezed(zk, N) for zk in z])
+    ref = abs(np.vdot(sq, dense_backprop(U3, n_out))) ** 2
+    assert gbs_hafnian(U3, z, n_out) == pytest.approx(ref, rel=1e-10)
+    assert gbs_hafnian(U3, z, [1, 1, 1]) == 0  # odd photon number
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_gbs_tn_matches_hafnian(seed):
+    L = 5
+    U = unitary_group.rvs(L, random_state=seed)
+    z = [1, 1j, 1, 1j, 1]
+    for n_out in ([2, 1, 0, 1, 2], [0, 2, 0, 0, 2], [1, 1, 1, 1, 0]):
+        ref = gbs_hafnian(U, z, n_out)
+        for method in ("naive", "dmrg"):
+            HM, _ = loc_prop(n_out, U, Dmax=64, method=method)
+            assert gbs(HM, z) == pytest.approx(ref, rel=1e-10)

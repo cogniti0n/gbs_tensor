@@ -12,6 +12,7 @@ dependencies = ["numpy", "scipy"]
 
 [project.optional-dependencies]
 test = ["pytest"]
+figures = ["matplotlib"]
 
 [tool.setuptools]
 packages = ["gbs_tensor"]

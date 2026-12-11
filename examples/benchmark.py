@@ -2,22 +2,21 @@
 
 Mirrors the benchmark in the project report: L = 5 modes, squeezing
 parameters [1, i, 1, i, 1], a random unitary circuit, and output pattern
-|2, 1, 0, 1, 2>. The reference is computed without bond-dimension truncation.
+|2, 1, 0, 1, 2>. The reference probability is the Hafnian baseline.
 """
 
 import numpy as np
 from scipy.stats import unitary_group
 
-from gbs_tensor import gbs, loc_prop
+from gbs_tensor import gbs, gbs_hafnian, loc_prop
 
 L = 5
 U = unitary_group.rvs(L, random_state=0)
 n_out = [2, 1, 0, 1, 2]  # total photon number must be even for squeezed vacuum
 z_sq = [1, 1j, 1, 1j, 1]
 
-HM_exact, _ = loc_prop(n_out, U, Dmax=10_000)
-p_exact = gbs(HM_exact, z_sq)
-print(f"exact probability = {p_exact:.6e}\n")
+p_exact = gbs_hafnian(U, z_sq, n_out)
+print(f"Hafnian probability = {p_exact:.6e}\n")
 
 print(f"{'Dmax':>5} {'naive rel. err':>16} {'DMRG rel. err':>16}")
 for Dmax in [2, 4, 8, 12, 16, 20, 24, 32, 40]:
