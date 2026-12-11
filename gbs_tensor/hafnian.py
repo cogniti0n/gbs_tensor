@@ -115,3 +115,54 @@ def gbs_hafnian(U, z_sq, n_out) -> float:
     haf = hafnian(B[np.ix_(idx, idx)])
     norm = np.prod([factorial(k) for k in n_out]) * np.prod(np.cosh(r))
     return float(abs(haf) ** 2 / norm)
+
+
+def gbs_covariance(U, z_sq, eta: float = 1.0):
+    """Complex covariance matrix of lossy GBS output, in the ``(a, a^dag)`` basis.
+
+    Squeezed vacua ``S(z_j)|0>`` pass through uniform loss (transmission
+    ``eta``) and the circuit ``U``. Uniform loss commutes with ``U``, so it does
+    not matter on which side of the circuit it acts. With
+    ``N_ij = <a_i^dag a_j>`` and ``M_ij = <a_i a_j>``, the matrix is
+
+        sigma = [[N^T + I/2, M], [M^*, N + I/2]],
+
+    so the vacuum has ``sigma = I/2``.
+    """
+    U = np.asarray(U, dtype=complex)
+    z_sq = np.asarray(z_sq, dtype=complex)
+    r = np.abs(z_sq)
+    phase = np.where(r > 0, z_sq / np.where(r > 0, r, 1), 1)
+    N_in = np.diag(eta * np.sinh(r) ** 2)
+    M_in = np.diag(-eta * phase * np.sinh(r) * np.cosh(r))
+    N = U.conj() @ N_in @ U.T
+    M = U @ M_in @ U.T
+    L = U.shape[0]
+    eye = np.eye(L) / 2
+    return np.block([[N.T + eye, M], [M.conj(), N + eye]])
+
+
+def gbs_hafnian_lossy(U, z_sq, n_out, eta: float = 1.0) -> float:
+    """Probability of ``n_out`` for lossy GBS with uniform transmission ``eta``.
+
+    Uses the mixed-state formula (Kruse et al., PRA 100, 032326 (2019))
+
+        p(n) = Haf(A_n) / (prod_mu n_mu! * sqrt(det sigma_Q)),
+        sigma_Q = sigma + I/2,   A = X (I - sigma_Q^{-1}),
+
+    where ``X`` swaps the ``a`` and ``a^dag`` blocks and ``A_n`` repeats rows and
+    columns ``mu`` and ``mu + L`` ``n_mu`` times. For ``eta = 1`` this reduces to
+    :func:`gbs_hafnian`.
+    """
+    U = np.asarray(U)
+    n_out = np.asarray(n_out, dtype=int)
+    L = U.shape[0]
+    sigma = gbs_covariance(U, z_sq, eta)
+    sigma_Q = sigma + np.eye(2 * L) / 2
+    X = np.block([[np.zeros((L, L)), np.eye(L)], [np.eye(L), np.zeros((L, L))]])
+    A = X @ (np.eye(2 * L) - np.linalg.inv(sigma_Q))
+    idx = np.repeat(np.arange(L), n_out)
+    idx = np.concatenate([idx, idx + L])
+    haf = hafnian(A[np.ix_(idx, idx)])
+    norm = np.prod([factorial(k) for k in n_out]) * np.sqrt(np.linalg.det(sigma_Q).real)
+    return float(haf.real / norm)
