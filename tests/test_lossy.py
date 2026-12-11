@@ -5,7 +5,14 @@ import numpy as np
 import pytest
 from scipy.stats import unitary_group
 
-from gbs_tensor import LossyGBSSampler, gaussian_mps, gbs_hafnian, gbs_hafnian_lossy
+from gbs_tensor import (
+    LossyGBSSampler,
+    brickwork_circuit,
+    circuit_unitary,
+    gaussian_mps,
+    gbs_hafnian,
+    gbs_hafnian_lossy,
+)
 from gbs_tensor.lossy import givens_decomposition, loss_decomposition, mps_amplitude
 
 
@@ -97,3 +104,55 @@ def test_loss_lowers_bond_dimension():
     dims = [max(gaussian_mps(U, loss_decomposition(z, eta)[0], cutoff=6, tol=1e-8)[1].bond_dims)
             for eta in (1.0, 0.5, 0.2)]
     assert dims[0] > dims[1] > dims[2]
+
+
+def test_brickwork_circuit_structure():
+    L, depth = 6, 3
+    gates = brickwork_circuit(L, depth, rng=0)
+    assert len(gates) == 3 + 2 + 3  # bonds (0,2,4), (1,3), (0,2,4)
+    U = circuit_unitary(gates, L)
+    assert np.allclose(U @ U.conj().T, np.eye(L), atol=1e-12)
+    # depth 1: only pairs (0,1), (2,3), (4,5) mix
+    U1 = circuit_unitary(brickwork_circuit(L, 1, rng=0), L)
+    assert np.allclose(U1[2:, :2], 0) and np.allclose(U1[:2, 2:], 0)
+
+
+def test_gate_list_matches_unitary_and_hafnian():
+    L = 5
+    gates = brickwork_circuit(L, 3, rng=1)
+    U = circuit_unitary(gates, L)
+    z = np.array([0.5, 0.4j, 0.6, -0.3, 0.2 * np.exp(1j)])
+    mps_g, info_g = gaussian_mps(gates, z, cutoff=8, tol=1e-16)  # no bond truncation
+    mps_u, info_u = gaussian_mps(U, z, cutoff=8, tol=1e-16)
+    for n in ([0, 0, 0, 0, 0], [1, 1, 0, 0, 0], [2, 1, 0, 1, 0], [0, 1, 1, 1, 1]):
+        p_g = abs(mps_amplitude(mps_g, n)) ** 2 * info_g.norm2
+        p_u = abs(mps_amplitude(mps_u, n)) ** 2 * info_u.norm2
+        p_ref = gbs_hafnian(U, z, n)
+        assert p_g == pytest.approx(p_ref, rel=1e-9)
+        assert p_u == pytest.approx(p_ref, rel=1e-9)
+
+
+def test_depth_controls_bond_dimension():
+    L, cutoff = 8, 4
+    z = np.full(L, 0.6)
+    dims = {depth: max(gaussian_mps(brickwork_circuit(L, depth, rng=2), z, cutoff, tol=1e-8)[1].bond_dims)
+            for depth in (1, 2, 6)}
+    assert dims[1] <= cutoff + 1  # depth 1 only entangles disjoint pairs
+    assert dims[1] < dims[2] < dims[6]
+
+
+def test_sampler_accepts_gate_list():
+    L, eta = 6, 0.5
+    gates = brickwork_circuit(L, 2, rng=3)
+    z = np.full(L, 0.6)
+    S = LossyGBSSampler(gates, z, eta, cutoff=8)
+    assert np.allclose(S.U, circuit_unitary(gates, L))
+    samples = S.sample(1500, rng=0)
+    expected = eta * (np.abs(S.U) ** 2) @ np.sinh(np.abs(z)) ** 2
+    stderr = samples.std(0) / np.sqrt(len(samples))
+    assert np.all(np.abs(samples.mean(0) - expected) < 4 * stderr)
+
+
+def test_gate_out_of_range_raises():
+    with pytest.raises(ValueError):
+        gaussian_mps([(3, np.eye(2))], np.zeros(4), cutoff=2)

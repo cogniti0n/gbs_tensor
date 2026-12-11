@@ -29,9 +29,11 @@ samples the displaced MPS exactly, one mode at a time. Loss lowers ``r'`` and
 with it the entanglement of ``|psi'>``, which is the knob that makes lossy GBS
 cheaper for tensor networks.
 
-``|psi'>`` is built by decomposing ``U`` into nearest-neighbour beam splitters
-(Givens rotations, Reck-style) and applying them as two-site gates with SVD
-truncation (TEBD). MPS site tensors use the package's ``(left, right,
+``|psi'>`` is built by applying nearest-neighbour beam splitters as two-site
+gates with SVD truncation (TEBD). A general ``U`` is first decomposed into a
+triangle of them (Givens rotations, Reck-style). A shallow circuit can instead
+be given directly as a list of gates (:func:`brickwork_circuit`), so its depth,
+and with it the entanglement, stays under control. MPS site tensors use the package's ``(left, right,
 physical)`` leg order.
 """
 
@@ -175,6 +177,62 @@ def givens_decomposition(U):
     return gates, np.diag(W).copy()
 
 
+def circuit_unitary(gates, L: int) -> np.ndarray:
+    """Mode transformation ``U`` of a list of nearest-neighbour gates.
+
+    ``gates`` is a sequence of ``(i, u)`` in the order they act, each a 2x2
+    unitary ``u`` on modes ``(i, i + 1)`` (``a_k^dag -> sum_l u[l, k] a_l^dag``).
+    The result uses the package convention ``U[mu, nu]`` = amplitude for input
+    mode ``nu`` -> output mode ``mu``.
+    """
+    U = np.eye(L, dtype=complex)
+    for i, u in gates:
+        U[i:i + 2, :] = np.asarray(u) @ U[i:i + 2, :]
+    return U
+
+
+def brickwork_circuit(L: int, depth: int, rng=None):
+    """Random brickwork circuit: ``depth`` layers of Haar-random 2x2 unitaries.
+
+    Layer ``t`` acts on the bonds ``(i, i + 1)`` with ``i = t mod 2, t mod 2 + 2, ...``.
+    Gates within a layer commute; odd layers are listed right to left, so
+    :func:`gaussian_mps` sweeps back and forth instead of jumping.
+    Returns a gate list for :func:`gaussian_mps`, :class:`LossyGBSSampler`
+    and :func:`circuit_unitary`.
+    """
+    from scipy.stats import unitary_group
+
+    rng = np.random.default_rng(rng)
+    gates = []
+    for t in range(depth):
+        layer = [(i, unitary_group.rvs(2, random_state=rng)) for i in range(t % 2, L - 1, 2)]
+        gates.extend(layer if t % 2 == 0 else layer[::-1])
+    return gates
+
+
+def _is_gate_list(circuit) -> bool:
+    if isinstance(circuit, np.ndarray):
+        return False
+    circuit = list(circuit)
+    return len(circuit) == 0 or (isinstance(circuit[0], tuple) and len(circuit[0]) == 2
+                                 and np.ndim(circuit[0][1]) == 2)
+
+
+def _as_gates(circuit, L: int):
+    """``(gates in application order, input phases, U)`` for a unitary or a gate list."""
+    if _is_gate_list(circuit):
+        gates = [(int(i), np.asarray(u, dtype=complex)) for i, u in circuit]
+        for i, u in gates:
+            if not 0 <= i < L - 1 or u.shape != (2, 2):
+                raise ValueError(f"Gate on modes ({i}, {i + 1}) does not fit {L} modes.")
+        return gates, np.ones(L, dtype=complex), circuit_unitary(gates, L)
+    U = np.asarray(circuit, dtype=complex)
+    if U.shape != (L, L):
+        raise ValueError("The circuit unitary must be L x L, with L = len(z_sq).")
+    gates, phases = givens_decomposition(U)
+    return gates[::-1], phases, U
+
+
 # ---------------------------------------------------------------------------
 # MPS of the pure Gaussian part
 # ---------------------------------------------------------------------------
@@ -217,12 +275,16 @@ def _truncate(s, Dmax, tol):
     return keep
 
 
-def gaussian_mps(U, z_sq, cutoff: int, Dmax: int | None = None, tol: float = 1e-12):
+def gaussian_mps(circuit, z_sq, cutoff: int, Dmax: int | None = None, tol: float = 1e-12):
     """MPS of ``U S(z)|0>`` with local Fock cutoff ``cutoff`` (dimension ``cutoff + 1``).
 
     Parameters
     ----------
-    U : (L, L) unitary ndarray
+    circuit : (L, L) unitary ndarray, or list of ``(i, u)`` gates
+        A unitary is decomposed into a triangle of ``L(L-1)/2`` nearest-neighbour
+        beam splitters (:func:`givens_decomposition`). A gate list (in the order
+        the gates act, e.g. from :func:`brickwork_circuit`) is applied as given,
+        so a shallow circuit keeps its low depth.
     z_sq : sequence of complex
         Squeezing parameters.
     cutoff : int
@@ -238,10 +300,10 @@ def gaussian_mps(U, z_sq, cutoff: int, Dmax: int | None = None, tol: float = 1e-
     mps : list of ndarray, normalised, legs ``(left, right, physical)``
     info : MPSInfo
     """
-    U = np.asarray(U, dtype=complex)
-    L = U.shape[0]
+    z_sq = np.asarray(z_sq, dtype=complex)
+    L = z_sq.size
     d = cutoff + 1
-    gates, phases = givens_decomposition(U)
+    gates, phases, _ = _as_gates(circuit, L)
 
     mps, norm2 = [], 1.0
     for j in range(L):
@@ -252,7 +314,7 @@ def gaussian_mps(U, z_sq, cutoff: int, Dmax: int | None = None, tol: float = 1e-
 
     gate_cache = {}
     center = 0
-    for i, u in reversed(gates):
+    for i, u in gates:
         key = u.tobytes()
         if key not in gate_cache:
             gate_cache[key] = beam_splitter_gate(u, d)
@@ -312,7 +374,8 @@ class LossyGBSSampler:
 
     Parameters
     ----------
-    U : (L, L) unitary ndarray
+    circuit : (L, L) unitary ndarray, or list of ``(i, u)`` gates
+        See :func:`gaussian_mps`. The unitary is available as ``self.U``.
     z_sq : sequence of complex
         Input squeezing parameters.
     eta : float
@@ -325,13 +388,13 @@ class LossyGBSSampler:
     Dmax, tol : bond truncation of ``|psi'>``, see :func:`gaussian_mps`.
     """
 
-    def __init__(self, U, z_sq, eta: float, cutoff: int = 8, out_cutoff: int | None = None,
+    def __init__(self, circuit, z_sq, eta: float, cutoff: int = 8, out_cutoff: int | None = None,
                  Dmax: int | None = None, tol: float = 1e-12):
-        self.U = np.asarray(U, dtype=complex)
-        self.L = self.U.shape[0]
+        self.L = len(z_sq)
+        self.U = _as_gates(circuit, self.L)[2]
         self.eta = eta
         self.z_pure, self.noise_std, self.noise_dir = loss_decomposition(z_sq, eta)
-        self.mps, self.info = gaussian_mps(self.U, self.z_pure, cutoff, Dmax, tol)
+        self.mps, self.info = gaussian_mps(circuit, self.z_pure, cutoff, Dmax, tol)
         self.d = cutoff + 1
         self.d_out = (cutoff + 4 if out_cutoff is None else out_cutoff) + 1
         self._displace = Displacer(self.d_out, self.d)
